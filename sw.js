@@ -1,4 +1,4 @@
-const CACHE = 'timetrack-v6';
+const CACHE = 'timetrack-v7';
 const ASSETS = [
   './',
   'index.html',
