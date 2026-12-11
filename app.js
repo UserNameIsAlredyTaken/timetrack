@@ -130,13 +130,6 @@ function sortedParts(totals) {
 function barHTML(parts, scale) {
   return parts.map(x => `<i style="width:${(x.h / scale) * 100}%;background:${x.cat.color}"></i>`).join('');
 }
-function legendHTML(parts) {
-  return `<div class="legend">${parts.map(x => `
-    <div><span class="dot" style="--c:${x.cat.color}"></span>
-    <span class="name">${esc(x.cat.name)}</span>
-    <span class="h">${fmtH(x.h)}</span>
-    <span class="p">${fmtP(x.p)}</span></div>`).join('')}</div>`;
-}
 
 // ---------- Экран добавления ----------
 
@@ -406,101 +399,316 @@ $('#list').addEventListener('click', e => {
 
 // ---------- Статистика ----------
 
-let statsMode = 'days';
-let statsWeek = weekStart(today());
+const MONTHS_FULL = ['январь', 'февраль', 'март', 'апрель', 'май', 'июнь', 'июль', 'август', 'сентябрь', 'октябрь', 'ноябрь', 'декабрь'];
+
+let statsTab = 'dist';        // dist — распределение, trend — динамика
+let distPeriod = 'week';      // day | week | month | all | custom
+let distAnchor = today();     // любой день внутри показываемого дня/недели/месяца
+let customFrom = addDays(today(), -29);
+let customTo = today();
+let trendGrain = 'week';      // day | week | month
+let trendOpen = null;         // категория, раскрытая в динамике
+
+function monthStart(s) { return s.slice(0, 8) + '01'; }
+function addMonths(s, n) { const d = parse(monthStart(s)); d.setMonth(d.getMonth() + n); return iso(d); }
+function monthEnd(s) { return addDays(addMonths(s, 1), -1); }
+function fmtDate(s) {
+  const d = parse(s);
+  const base = `${d.getDate()} ${MONTHS[d.getMonth()]}`;
+  return d.getFullYear() === new Date().getFullYear() ? base : `${base} ${d.getFullYear()}`;
+}
+// Короткий формат для подписей на графиках: «3,5 ч», «40 мин».
+function fmtShort(h) {
+  if (h > 0 && h < 1) return `${Math.round(h * 60)} мин`;
+  return `${String(Math.round(h * 10) / 10).replace('.', ',')} ч`;
+}
+
+// Часы по категориям для каждой даты, чтобы не перебирать все записи на каждый день.
+function entriesByDate() {
+  const m = new Map();
+  for (const e of state.entries) {
+    const t = m.get(e.date) || {};
+    t[e.catId] = (t[e.catId] || 0) + e.hours;
+    m.set(e.date, t);
+  }
+  return m;
+}
+
+// Сумма по категориям за [from, to] по тому же правилу, что dayTotals:
+// остаток суток уходит в категорию по умолчанию, считаются дни с первой записи по сегодня.
+function rangeTotals(idx, from, to, first) {
+  const totals = {};
+  let days = 0, logged = 0;
+  const hi = to > today() ? today() : to;
+  for (let d = from < first ? first : from; d <= hi; d = addDays(d, 1)) {
+    const t = idx.get(d) || {};
+    let sum = 0;
+    for (const k in t) { totals[k] = (totals[k] || 0) + t[k]; sum += t[k]; }
+    if (sum < DAY_HOURS) totals[DEFAULT_ID] = (totals[DEFAULT_ID] || 0) + DAY_HOURS - sum;
+    logged += sum;
+    days++;
+  }
+  return { totals, days, logged };
+}
 
 function renderStats() {
   const el = $('#stats');
+  document.querySelectorAll('#stats-tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === statsTab));
   const first = firstDate();
   if (!first) {
     el.innerHTML = `<div class="empty-state">Статистика появится после первой записи</div>`;
     return;
   }
-  if (statsMode === 'days') renderDays(el, first);
-  else renderWeeks(el, first);
+  if (statsTab === 'dist') renderDist(el, first);
+  else renderTrend(el, first);
 }
 
-function weekData(ws, first) {
-  const days = [];
-  const total = {};
-  for (let i = 0; i < 7; i++) {
-    const d = addDays(ws, i);
-    const r = dayTotals(d, first);
-    days.push({ date: d, ...r });
-    merge(total, r.totals);
+// ----- Распределение -----
+
+function distRange(first) {
+  const t = today();
+  if (distPeriod === 'day') {
+    return { from: distAnchor, to: distAnchor, label: dayLabel(distAnchor), prev: distAnchor > first, next: distAnchor < t };
   }
-  return { days, total };
+  if (distPeriod === 'week') {
+    const ws = weekStart(distAnchor), we = addDays(ws, 6);
+    return { from: ws, to: we, label: weekLabel(ws), prev: ws > first, next: we < t };
+  }
+  if (distPeriod === 'month') {
+    const ms = monthStart(distAnchor), me = monthEnd(ms), d = parse(ms);
+    const label = d.getFullYear() === new Date().getFullYear()
+      ? MONTHS_FULL[d.getMonth()] : `${MONTHS_FULL[d.getMonth()]} ${d.getFullYear()}`;
+    return { from: ms, to: me, label, prev: ms > first, next: me < t };
+  }
+  if (distPeriod === 'all') return { from: first, to: t, label: `${fmtDate(first)} – сегодня` };
+  const [from, to] = customFrom <= customTo ? [customFrom, customTo] : [customTo, customFrom];
+  return { from, to, custom: true };
 }
 
-function renderDays(el, first) {
-  const curWeek = weekStart(today());
-  const firstWeek = weekStart(first);
-  if (statsWeek > curWeek) statsWeek = curWeek;
-  if (statsWeek < firstWeek) statsWeek = firstWeek;
+function stepDist(step) {
+  if (distPeriod === 'day') distAnchor = addDays(distAnchor, step);
+  else if (distPeriod === 'week') distAnchor = addDays(distAnchor, 7 * step);
+  else if (distPeriod === 'month') distAnchor = addMonths(distAnchor, step);
+  if (distAnchor > today()) distAnchor = today();
+  renderStats();
+}
 
-  const { days, total } = weekData(statsWeek, first);
-  const { parts, sum } = sortedParts(total);
+function donutSVG(parts, sum) {
+  const gap = parts.length > 1 ? 0.5 : 0;
+  let off = 0;
+  const segs = parts.map(x => {
+    const len = (x.h / sum) * 100;
+    const dash = Math.max(len - gap, 0.01);
+    const s = `<circle r="15.915" cx="21" cy="21" fill="none" stroke-width="5.5" style="stroke:${x.cat.color}"
+      stroke-dasharray="${dash} ${100 - dash}" stroke-dashoffset="${-off}"/>`;
+    off += len;
+    return s;
+  }).join('');
+  return `<svg class="donut" viewBox="0 0 42 42" aria-hidden="true">
+    <circle r="15.915" cx="21" cy="21" fill="none" stroke-width="5.5" style="stroke:var(--soft)"/>${segs}</svg>`;
+}
+
+// Столбики «по дням» (или по неделям для длинных периодов); каждый столбик — доли суток.
+function columnsHTML(idx, r, first, order) {
+  const span = Math.round((parse(r.to) - parse(r.from)) / 864e5) + 1;
+  const weekly = span > 62;
+  const cols = [];
+  if (weekly) {
+    for (let s = weekStart(r.from); s <= r.to; s = addDays(s, 7)) {
+      const from = s < r.from ? r.from : s, to = addDays(s, 6) > r.to ? r.to : addDays(s, 6);
+      cols.push({ from, to, label: `${parse(s).getDate()}.${String(parse(s).getMonth() + 1).padStart(2, '0')}`, attr: `data-col-week="${s}"` });
+    }
+  } else {
+    for (let d = r.from; d <= r.to; d = addDays(d, 1)) {
+      const label = span <= 7 ? WDAYS[parse(d).getDay()] : String(parse(d).getDate());
+      cols.push({ from: d, to: d, label, attr: `data-col-day="${d}"` });
+    }
+  }
+  const step = Math.ceil(cols.length / 8);
+  return `<div class="cols${cols.length > 16 ? ' dense' : ''}">${cols.map((c, i) => {
+    const { totals, days } = rangeTotals(idx, c.from, c.to, first);
+    const sum = Object.values(totals).reduce((a, b) => a + b, 0);
+    const scale = Math.max(DAY_HOURS * days, sum);
+    const segs = days ? order.filter(id => totals[id] > 0)
+      .map(id => `<i style="height:${(totals[id] / scale) * 100}%;background:${catById(id).color}"></i>`).join('') : '';
+    const label = i % step === 0 || cols.length <= 8 ? esc(c.label) : '';
+    return `<button type="button" class="col${days ? '' : ' empty'}" ${c.attr} ${days ? '' : 'disabled'}>
+      <span class="stack">${segs}</span><span class="xl">${label}</span></button>`;
+  }).join('')}</div>`;
+}
+
+function renderDist(el, first) {
+  const r = distRange(first);
+  const idx = entriesByDate();
+  const { totals, days, logged } = rangeTotals(idx, r.from, r.to, first);
+  const { parts, sum } = sortedParts(totals);
+
+  const periods = [['day', 'День'], ['week', 'Неделя'], ['month', 'Месяц'], ['all', 'Всё'], ['custom', 'Период']];
+  const nav = r.custom
+    ? `<div class="range-inputs">
+        <label>с <input type="date" data-custom="from" value="${r.from}" max="${today()}"></label>
+        <label>по <input type="date" data-custom="to" value="${r.to}" max="${today()}"></label>
+      </div>`
+    : `<div class="week-nav">
+        ${r.prev === undefined ? '<span></span>' : `<button type="button" data-step="-1" ${r.prev ? '' : 'disabled'} aria-label="Назад">‹</button>`}
+        <span class="label">${r.label}</span>
+        ${r.next === undefined ? '<span></span>' : `<button type="button" data-step="1" ${r.next ? '' : 'disabled'} aria-label="Вперёд">›</button>`}
+      </div>`;
+
+  const body = !days
+    ? `<div class="stat-card"><div class="muted">Нет данных за этот период</div></div>`
+    : `<div class="stat-card">
+        <div class="donut-wrap">
+          ${donutSVG(parts, sum)}
+          <div class="donut-center">
+            <b>${days === 1 ? fmtShort(logged) : `${days} ${plural(days, 'день', 'дня', 'дней')}`}</b>
+            <span>${days === 1 ? `записано из ${DAY_HOURS}` : `записано ${fmtP(logged / (DAY_HOURS * days))}`}</span>
+          </div>
+        </div>
+        <div class="dist-legend">${parts.map(x => `
+          <button type="button" class="lrow" data-legend-cat="${x.cat.id}">
+            <span class="dot" style="--c:${x.cat.color}"></span>
+            <span class="name">${esc(x.cat.name)}${days > 1 ? `<small>${fmtH(x.h / days)} в день</small>` : ''}</span>
+            <span class="h">${fmtH(x.h)}</span>
+            <span class="p">${fmtP(x.p)}</span>
+          </button>`).join('')}
+        </div>
+      </div>
+      ${r.from !== r.to ? `<div class="stat-card">
+        <h3>${Math.round((parse(r.to) - parse(r.from)) / 864e5) + 1 > 62 ? 'По неделям' : 'По дням'}</h3>
+        ${columnsHTML(idx, r, first, parts.map(x => x.cat.id))}
+      </div>` : ''}`;
 
   el.innerHTML = `
-    <div class="week-nav">
-      <button type="button" data-step="-1" ${statsWeek <= firstWeek ? 'disabled' : ''} aria-label="Предыдущая неделя">‹</button>
-      <span class="label">${weekLabel(statsWeek)}</span>
-      <button type="button" data-step="1" ${statsWeek >= curWeek ? 'disabled' : ''} aria-label="Следующая неделя">›</button>
-    </div>
-    <div class="stat-card">
-      <h3>За неделю <span>${fmtH(sum)}</span></h3>
-      ${sum ? `<div class="bar">${barHTML(parts, sum)}</div>${legendHTML(parts)}` : '<div class="muted">Нет данных</div>'}
-    </div>
-    <div class="stat-card days">
-      ${days.map(d => {
-        const { parts: dp, sum: ds } = sortedParts(d.totals);
-        const wd = WDAYS[parse(d.date).getDay()];
-        return `<button type="button" class="day-row${d.counted ? '' : ' future'}" data-date="${d.date}">
-          <div class="top"><span>${wd}, ${parse(d.date).getDate()} ${MONTHS[parse(d.date).getMonth()]}</span>
-          <span class="muted">${d.counted ? `${fmtH(d.logged)} записано` : '—'}</span></div>
-          <div class="bar">${barHTML(dp, Math.max(DAY_HOURS, ds))}</div>
-          ${openDays.has(d.date) && ds ? legendHTML(dp) : ''}
-        </button>`;
-      }).join('')}
-    </div>`;
+    <div class="seg wide period">${periods.map(([k, t]) =>
+      `<button type="button" data-period="${k}" class="${k === distPeriod ? 'on' : ''}">${t}</button>`).join('')}</div>
+    ${nav}
+    ${body}`;
 }
 
-const openDays = new Set();
-
-function renderWeeks(el, first) {
-  const weeks = [];
-  for (let ws = weekStart(today()); ws >= weekStart(first); ws = addDays(ws, -7)) weeks.push(ws);
-  el.innerHTML = weeks.map(ws => {
-    const { total } = weekData(ws, first);
-    const { parts, sum } = sortedParts(total);
-    return `<div class="stat-card">
-      <h3>${weekLabel(ws)} <span>${fmtH(sum)}</span></h3>
-      <div class="bar">${barHTML(parts, sum)}</div>
-      ${legendHTML(parts)}
-    </div>`;
-  }).join('');
+function plural(n, one, few, many) {
+  const m10 = n % 10, m100 = n % 100;
+  if (m10 === 1 && m100 !== 11) return one;
+  if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return few;
+  return many;
 }
+
+// ----- Динамика -----
+
+function trendBuckets(first) {
+  const t = today();
+  const out = [];
+  if (trendGrain === 'day') {
+    for (let i = 29; i >= 0; i--) {
+      const d = addDays(t, -i);
+      out.push({ from: d, to: d, label: String(parse(d).getDate()), title: fmtDate(d) });
+    }
+  } else if (trendGrain === 'week') {
+    const ws = weekStart(t);
+    for (let i = 11; i >= 0; i--) {
+      const s = addDays(ws, -7 * i), d = parse(s);
+      out.push({ from: s, to: addDays(s, 6), label: `${d.getDate()}.${String(d.getMonth() + 1).padStart(2, '0')}`, title: weekLabel(s) });
+    }
+  } else {
+    const ms = monthStart(t);
+    for (let i = 11; i >= 0; i--) {
+      const s = addMonths(ms, -i);
+      out.push({ from: s, to: monthEnd(s), label: MONTHS[parse(s).getMonth()], title: MONTHS_FULL[parse(s).getMonth()] });
+    }
+  }
+  return out.filter(b => b.to >= first);
+}
+
+function renderTrend(el, first) {
+  const idx = entriesByDate();
+  const buckets = trendBuckets(first);
+  const total = {};
+  for (const b of buckets) {
+    const { totals, days } = rangeTotals(idx, b.from, b.to, first);
+    b.avg = {};
+    for (const k in totals) {
+      b.avg[k] = totals[k] / days;
+      total[k] = (total[k] || 0) + totals[k];
+    }
+  }
+  const cats = sortedParts(total).parts.map(x => x.cat);
+  const grains = [['day', 'Дни'], ['week', 'Недели'], ['month', 'Месяцы']];
+  const caption = { day: 'последние 30 дней', week: 'последние 12 недель', month: 'последние 12 месяцев' }[trendGrain];
+
+  el.innerHTML = `
+    <div class="seg wide period">${grains.map(([k, t]) =>
+      `<button type="button" data-grain="${k}" class="${k === trendGrain ? 'on' : ''}">${t}</button>`).join('')}</div>
+    <p class="caption">Часов в день в среднем, ${caption}. Нажмите на категорию, чтобы раскрыть график.</p>
+    <div class="stat-card trend">${cats.map(c => {
+      const vals = buckets.map(b => b.avg[c.id] || 0);
+      const max = Math.max(...vals) || 1;
+      const last = vals[vals.length - 1], prev = vals[vals.length - 2];
+      const diff = prev === undefined ? 0 : last - prev;
+      const delta = Math.abs(diff) >= 1 / 60 ? `${diff > 0 ? '↑' : '↓'} ${fmtShort(Math.abs(diff))}` : '';
+      const open = trendOpen === c.id;
+      return `<button type="button" class="trend-row${open ? ' open' : ''}" data-trend-cat="${c.id}" style="--c:${c.color}">
+        <span class="tr-head">
+          <span class="dot"></span><span class="name">${esc(c.name)}</span>
+          <span class="tr-delta">${delta}</span>
+          <span class="tr-val">${fmtShort(last)}</span>
+        </span>
+        ${open ? trendDetail(buckets, vals, max) : `<span class="spark">${vals.map(v =>
+          `<i style="height:${Math.max((v / max) * 100, 3)}%"></i>`).join('')}</span>`}
+      </button>`;
+    }).join('')}</div>`;
+
+  const openRow = el.querySelector('.trend-row.open');
+  if (openRow) openRow.scrollIntoView({ block: 'nearest' });
+}
+
+function trendDetail(buckets, vals, max) {
+  const showVals = buckets.length <= 12;
+  const step = Math.ceil(buckets.length / 8);
+  return `<span class="tdetail">
+    <span class="tmax">ч/день, макс ${fmtShort(max)}</span>
+    <span class="tbars">${buckets.map((b, i) => `
+      <span class="tcol" title="${esc(b.title)}: ${fmtH(vals[i])} в день">
+        ${showVals ? `<span class="tv">${vals[i] >= 0.05 ? String(Math.round(vals[i] * 10) / 10).replace('.', ',') : ''}</span>` : ''}
+        <span class="tbar"><i style="height:${Math.max((vals[i] / max) * 100, 2)}%"></i></span>
+        <span class="xl">${i % step === 0 ? esc(b.label) : ''}</span>
+      </span>`).join('')}</span>
+  </span>`;
+}
+
+// ----- События -----
 
 $('#stats').addEventListener('click', e => {
-  const step = e.target.closest('[data-step]');
-  if (step) {
-    statsWeek = addDays(statsWeek, 7 * Number(step.dataset.step));
-    return renderStats();
-  }
-  const row = e.target.closest('.day-row');
-  if (row) {
-    const d = row.dataset.date;
-    openDays.has(d) ? openDays.delete(d) : openDays.add(d);
-    renderStats();
-  }
+  const t = e.target;
+  const period = t.closest('[data-period]');
+  if (period) { distPeriod = period.dataset.period; return renderStats(); }
+  const step = t.closest('[data-step]');
+  if (step) return stepDist(Number(step.dataset.step));
+  const day = t.closest('[data-col-day]');
+  if (day) { distPeriod = 'day'; distAnchor = day.dataset.colDay; return renderStats(); }
+  const week = t.closest('[data-col-week]');
+  if (week) { distPeriod = 'week'; distAnchor = week.dataset.colWeek; return renderStats(); }
+  const legend = t.closest('[data-legend-cat]');
+  if (legend) { statsTab = 'trend'; trendOpen = legend.dataset.legendCat; return renderStats(); }
+  const grain = t.closest('[data-grain]');
+  if (grain) { trendGrain = grain.dataset.grain; return renderStats(); }
+  const row = t.closest('[data-trend-cat]');
+  if (row) { trendOpen = trendOpen === row.dataset.trendCat ? null : row.dataset.trendCat; return renderStats(); }
 });
 
-document.querySelector('.seg').addEventListener('click', e => {
+$('#stats').addEventListener('change', e => {
+  const inp = e.target.closest('[data-custom]');
+  if (!inp || !inp.value) return;
+  if (inp.dataset.custom === 'from') customFrom = inp.value;
+  else customTo = inp.value;
+  renderStats();
+});
+
+$('#stats-tabs').addEventListener('click', e => {
   const b = e.target.closest('button');
   if (!b) return;
-  statsMode = b.dataset.mode;
-  document.querySelectorAll('.seg button').forEach(x => x.classList.toggle('on', x === b));
+  statsTab = b.dataset.tab;
   renderStats();
+  window.scrollTo(0, 0);
 });
 
 // ---------- Категории ----------
@@ -729,7 +937,7 @@ document.querySelector('.tabs').addEventListener('click', e => {
   document.querySelectorAll('.tabs button').forEach(x => x.classList.toggle('on', x === b));
   document.querySelectorAll('.view').forEach(v => v.classList.toggle('active', v.id === `view-${b.dataset.view}`));
   if (b.dataset.view === 'add') { dateTouched = false; selCat = null; }
-  if (b.dataset.view === 'stats') statsWeek = weekStart(today());
+  if (b.dataset.view === 'stats') distAnchor = today();
   renderAll();
   window.scrollTo(0, 0);
 });

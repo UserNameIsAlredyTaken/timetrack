@@ -77,12 +77,10 @@
 
     <!-- Статистика -->
     <section id="view-stats" class="view">
-      <div class="stats-head">
-        <h1>Статистика</h1>
-        <div class="seg" role="tablist">
-          <button type="button" data-mode="days" class="on">Дни</button>
-          <button type="button" data-mode="weeks">Недели</button>
-        </div>
+      <h1>Статистика</h1>
+      <div id="stats-tabs" class="seg wide stats-tabs" role="tablist">
+        <button type="button" data-tab="dist" class="on">Распределение</button>
+        <button type="button" data-tab="trend">Динамика</button>
       </div>
       <div id="stats"></div>
     </section>
